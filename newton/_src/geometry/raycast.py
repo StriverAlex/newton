@@ -488,6 +488,16 @@ def ray_intersect_cylinder(
     return t_hit, normal
 
 
+if TYPE_CHECKING:
+    # Warp's host vector index includes slice results; scalar kernel indices do not.
+    def _xyz(_v: wp.vec3) -> tuple[float, float, float]: ...
+else:
+
+    @wp.func
+    def _xyz(v: wp.vec3):
+        return v[0], v[1], v[2]
+
+
 @wp.func
 def ray_intersect_cone(
     ray_origin: wp.vec3, ray_direction: wp.vec3, radius: float, half_height: float
@@ -508,56 +518,40 @@ def ray_intersect_cone(
     t_hit = -1.0
     normal = wp.vec3(0.0)
 
-    if wp.abs(half_height) < MINVAL:
+    if half_height < MINVAL or radius <= 0.0:
         return t_hit, normal
 
-    if radius <= 0.0:
-        return t_hit, normal
+    ox, oy, oz = _xyz(ray_origin)
+    dx, dy, dz = _xyz(ray_direction)
 
-    # pa = tip (cone extremes), pb = base center, ra = 0 (tip radius), rb = radius (base radius)
-    # Check conventions.rst, section "Newton Collision Primitives"
-    pa = wp.vec3(0.0, 0.0, half_height)  # tip at +half_height
-    pb = wp.vec3(0.0, 0.0, -half_height)  # base center at -half_height
-    ra = 0.0  # radius at tip
-    rb = radius  # radius at base
+    # Intersect the closed base and the finite side. Either can be the first
+    # surface along the ray, even when the ray starts inside the cone.
+    if wp.abs(dz) > MINVAL:
+        t = (-half_height - oz) / dz
+        p = ray_origin + t * ray_direction
+        if t >= 0.0 and p[0] * p[0] + p[1] * p[1] <= radius * radius:
+            t_hit = t
 
-    ba = pb - pa
-    oa = ray_origin - pa
-    ob = ray_origin - pb
-    m0 = wp.dot(ba, ba)
-    m1 = wp.dot(oa, ba)
-    m2 = wp.dot(ray_direction, ba)
-    m3 = wp.dot(ray_direction, oa)
-    m5 = wp.dot(oa, oa)
-    m9 = wp.dot(ob, ba)
-
-    # caps
-    if m1 < 0.0:
-        temp = oa * m2 - ray_direction * m1
-        if wp.dot(temp, temp) < (ra * ra * m2 * m2):
-            if wp.abs(m2) > MINVAL:
-                t_hit = -m1 / m2
-    elif m9 > 0.0:
-        if wp.abs(m2) > MINVAL:
-            t = -m9 / m2
-            temp_ob = ob + ray_direction * t
-            if wp.dot(temp_ob, temp_ob) < (rb * rb):
-                t_hit = t
-
-    if t_hit < 0.0:
-        # body
-        rr = ra - rb
-        hy = m0 + rr * rr
-        k2 = m0 * m0 - m2 * m2 * hy
-        k1 = m0 * m0 * m3 - m1 * m2 * hy + m0 * ra * (rr * m2 * 1.0)
-        k0 = m0 * m0 * m5 - m1 * m1 * hy + m0 * ra * (rr * m1 * 2.0 - m0 * ra)
-        h = k1 * k1 - k2 * k0
-
-        if h >= 0.0 and wp.abs(k2) >= MINVAL:
-            t = (-k1 - wp.sqrt(h)) / k2
-            y = m1 + t * m2
-            if y >= 0.0 and y <= m0:
-                t_hit = t
+    # x^2 + y^2 = slope^2 * (half_height - z)^2
+    slope = radius / (2.0 * half_height)
+    q = slope * (half_height - oz)
+    scaled_dz = slope * dz
+    a = dx * dx + dy * dy - scaled_dz * scaled_dz
+    b = ox * dx + oy * dy + q * scaled_dz
+    c = ox * ox + oy * oy - q * q
+    discriminant = b * b - a * c
+    if discriminant >= 0.0:
+        root = wp.sqrt(discriminant)
+        for i in range(2):
+            t = -1.0
+            if wp.abs(a) > MINVAL:
+                t = (-b - root) / a if i == 0 else (-b + root) / a
+            elif i == 0 and wp.abs(b) > MINVAL:
+                # A ray parallel to a generator leaves a linear equation.
+                t = -0.5 * c / b
+            if t >= 0.0 and (t_hit < 0.0 or t < t_hit):
+                if wp.abs(oz + t * dz) <= half_height:
+                    t_hit = t
 
     if t_hit >= 0.0:
         hit_local = ray_origin + t_hit * ray_direction
@@ -571,8 +565,6 @@ def ray_intersect_cone(
             if radial <= EPSILON:
                 normal_local = wp.vec3(0.0, 0.0, 1.0)
             else:
-                denom = wp.max(2.0 * wp.abs(half_height), EPSILON)
-                slope = radius / denom
                 normal_local = wp.normalize(wp.vec3(hit_local[0], hit_local[1], slope * radial))
         normal = wp.normalize(normal_local)
 

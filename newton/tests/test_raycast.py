@@ -361,6 +361,7 @@ def test_ray_intersect_barrel_cylinder(test: TestRaycast, device: str):
 
 
 def test_ray_intersect_cone(test: TestRaycast, device: str):
+    """Check cone entrances and exits through the side, base, and apex."""
     out_t = wp.zeros(1, dtype=float, device=device)
     out_n = wp.zeros(1, dtype=wp.vec3, device=device)
     geom_to_world = wp.transform_identity()
@@ -371,6 +372,9 @@ def test_ray_intersect_cone(test: TestRaycast, device: str):
         ("hit_body", wp.vec3(-2.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 1.5, 1e-3),
         ("hit_base", wp.vec3(0.0, 0.0, -2.0), wp.vec3(0.0, 0.0, 1.0), 1.0, 1e-3),  # base at z=-1
         ("hit_tip", wp.vec3(0.0, 0.0, 2.0), wp.vec3(0.0, 0.0, -1.0), 1.0, 1e-3),  # tip at z=+1
+        ("exit_side", wp.vec3(0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, 1e-5),
+        ("exit_base", wp.vec3(0.0), wp.vec3(0.0, 0.0, -1.0), 1.0, 1e-5),
+        ("parallel_to_side", wp.vec3(0.0), wp.vec3(0.5, 0.0, 1.0), 0.5, 1e-5),
         ("miss", wp.vec3(-2.0, 2.0, 0.0), wp.vec3(1.0, 0.0, 0.0), -1.0, 1e-5),
     ]
 
