@@ -17,6 +17,11 @@ from .types import GeoType
 if TYPE_CHECKING:
     from ..sim import Model
 
+    # Kernel indices 0 and 1 always read scalars, unlike host-side vector slices.
+    _RayBounds = tuple[float, float]
+else:
+    _RayBounds = wp.vec2
+
 # A small constant to avoid division by zero and other numerical issues
 MINVAL = 1e-15
 # Generic small epsilon for numerical comparisons
@@ -25,6 +30,7 @@ EPSILON = 1e-6
 PARALLEL_TOL = 1e-6
 
 _DEFAULT_MESH_MAX_T = 1.0e6
+_DEFAULT_RAY_BOUNDS = wp.vec2(0.0, MAXVAL)
 
 
 @wp.func
@@ -79,13 +85,16 @@ def map_ray_to_local(
 
 
 @wp.func
-def ray_intersect_sphere(ray_origin: wp.vec3, ray_direction: wp.vec3, r: float) -> tuple[float, wp.vec3]:
+def ray_intersect_sphere(
+    ray_origin: wp.vec3, ray_direction: wp.vec3, r: float, min_dist: float = 0.0
+) -> tuple[float, wp.vec3]:
     """Computes ray-sphere intersection in the sphere's local frame.
 
     Args:
         ray_origin: The origin of the ray in the sphere's local frame.
         ray_direction: The direction of the ray in the sphere's local frame.
         r: The radius of the sphere.
+        min_dist: Inclusive lower bound on the ray parameter.
 
     Returns:
         The distance and local-space normal of the intersection point along the ray, or -1.0 and a zero vector if there is no intersection.
@@ -107,13 +116,13 @@ def ray_intersect_sphere(ray_origin: wp.vec3, ray_direction: wp.vec3, r: float) 
     delta = b * b - c
     if delta >= 0.0:
         sqrt_delta = wp.sqrt(delta)
-        t1 = -b - sqrt_delta
-        if t1 >= 0.0:
-            t_hit = t1 * inv_d_len
+        t1 = (-b - sqrt_delta) * inv_d_len
+        if t1 >= min_dist:
+            t_hit = t1
         else:
-            t2 = -b + sqrt_delta
-            if t2 >= 0.0:
-                t_hit = t2 * inv_d_len
+            t2 = (-b + sqrt_delta) * inv_d_len
+            if t2 >= min_dist:
+                t_hit = t2
 
     if t_hit >= 0.0:
         normal = wp.normalize(ray_origin + t_hit * ray_direction)
@@ -161,7 +170,9 @@ def ray_intersect_particle_sphere(
 
 
 @wp.func
-def ray_intersect_ellipsoid(ray_origin: wp.vec3, ray_direction: wp.vec3, semi_axes: wp.vec3) -> tuple[float, wp.vec3]:
+def ray_intersect_ellipsoid(
+    ray_origin: wp.vec3, ray_direction: wp.vec3, semi_axes: wp.vec3, min_dist: float = 0.0
+) -> tuple[float, wp.vec3]:
     """Computes ray-ellipsoid intersection in the ellipsoid's local frame.
 
     The ellipsoid is defined by semi-axes (a, b, c) along the local X, Y, Z axes respectively.
@@ -171,6 +182,7 @@ def ray_intersect_ellipsoid(ray_origin: wp.vec3, ray_direction: wp.vec3, semi_ax
         ray_origin: The origin of the ray in the ellipsoid's local frame.
         ray_direction: The direction of the ray in the ellipsoid's local frame.
         semi_axes: The semi-axes (a, b, c) of the ellipsoid.
+        min_dist: Inclusive lower bound on the ray parameter.
 
     Returns:
         The distance and local-space normal of the intersection point along the ray, or -1.0 and a zero vector if there is no intersection.
@@ -207,10 +219,10 @@ def ray_intersect_ellipsoid(ray_origin: wp.vec3, ray_direction: wp.vec3, semi_ax
     t1 = (-b - h) / a
     t2 = (-b + h) / a
 
-    # Return nearest positive intersection
-    if t1 >= 0.0:
+    # Return the nearest eligible intersection
+    if t1 >= min_dist:
         t_hit = t1
-    elif t2 >= 0.0:
+    elif t2 >= min_dist:
         t_hit = t2
 
     if t_hit >= 0.0:
@@ -223,13 +235,16 @@ def ray_intersect_ellipsoid(ray_origin: wp.vec3, ray_direction: wp.vec3, semi_ax
 
 
 @wp.func
-def ray_intersect_box(ray_origin: wp.vec3, ray_direction: wp.vec3, size: wp.vec3) -> tuple[float, wp.vec3]:
+def ray_intersect_box(
+    ray_origin: wp.vec3, ray_direction: wp.vec3, size: wp.vec3, min_dist: float = 0.0
+) -> tuple[float, wp.vec3]:
     """Computes ray-box intersection in the box's local frame.
 
     Args:
         ray_origin: The origin of the ray in the box's local frame.
         ray_direction: The direction of the ray in the box's local frame.
         size: The half-extents of the box.
+        min_dist: Inclusive lower bound on the ray parameter.
 
     Returns:
         The distance and local-space normal of the intersection point along the ray, or -1.0 and a zero vector if there is no intersection.
@@ -261,9 +276,9 @@ def ray_intersect_box(ray_origin: wp.vec3, ray_direction: wp.vec3, size: wp.vec3
                 t_far = t2
                 far_axis = i
 
-    if hit == 1 and t_near <= t_far and t_far >= 0.0:
+    if hit == 1 and t_near <= t_far and t_far >= min_dist:
         # The entry face faces against the ray; from inside, the exit face faces along it.
-        if t_near >= 0.0:
+        if t_near >= min_dist:
             t_hit = t_near
             normal[near_axis] = -wp.sign(ray_direction[near_axis])
         else:
@@ -274,7 +289,9 @@ def ray_intersect_box(ray_origin: wp.vec3, ray_direction: wp.vec3, size: wp.vec3
 
 
 @wp.func
-def ray_intersect_capsule(ray_origin: wp.vec3, ray_direction: wp.vec3, r: float, h: float) -> tuple[float, wp.vec3]:
+def ray_intersect_capsule(
+    ray_origin: wp.vec3, ray_direction: wp.vec3, r: float, h: float, min_dist: float = 0.0
+) -> tuple[float, wp.vec3]:
     """Computes ray-capsule intersection in the capsule's local frame.
 
     The capsule is centered at the local origin with its cylindrical axis along local Z.
@@ -284,6 +301,7 @@ def ray_intersect_capsule(ray_origin: wp.vec3, ray_direction: wp.vec3, r: float,
         ray_direction: The direction of the ray in the capsule's local frame.
         r: The radius of the capsule.
         h: The half-height of the capsule's cylindrical part.
+        min_dist: Inclusive lower bound on the ray parameter.
 
     Returns:
         The distance and local-space normal of the intersection point along the ray, or -1.0 and a zero vector if there is no intersection.
@@ -309,13 +327,13 @@ def ray_intersect_capsule(ray_origin: wp.vec3, ray_direction: wp.vec3, r: float,
         if delta_cyl >= 0.0:
             sqrt_delta_cyl = wp.sqrt(delta_cyl)
             t1 = (-b_cyl - sqrt_delta_cyl) / (2.0 * a_cyl)
-            if t1 >= 0.0:
+            if t1 * inv_d_len >= min_dist:
                 z = ray_origin[2] + t1 * d_local_norm[2]
                 if wp.abs(z) <= h:
                     min_t = wp.min(min_t, t1)
 
             t2 = (-b_cyl + sqrt_delta_cyl) / (2.0 * a_cyl)
-            if t2 >= 0.0:
+            if t2 * inv_d_len >= min_dist:
                 z = ray_origin[2] + t2 * d_local_norm[2]
                 if wp.abs(z) <= h:
                     min_t = wp.min(min_t, t2)
@@ -329,12 +347,12 @@ def ray_intersect_capsule(ray_origin: wp.vec3, ray_direction: wp.vec3, r: float,
     if delta_top >= 0.0:
         sqrt_delta_top = wp.sqrt(delta_top)
         t1_top = -b_top - sqrt_delta_top
-        if t1_top >= 0.0:
+        if t1_top * inv_d_len >= min_dist:
             if (ray_origin[2] + t1_top * d_local_norm[2]) >= h:
                 min_t = wp.min(min_t, t1_top)
 
         t2_top = -b_top + sqrt_delta_top
-        if t2_top >= 0.0:
+        if t2_top * inv_d_len >= min_dist:
             if (ray_origin[2] + t2_top * d_local_norm[2]) >= h:
                 min_t = wp.min(min_t, t2_top)
 
@@ -346,12 +364,12 @@ def ray_intersect_capsule(ray_origin: wp.vec3, ray_direction: wp.vec3, r: float,
     if delta_bot >= 0.0:
         sqrt_delta_bot = wp.sqrt(delta_bot)
         t1_bot = -b_bot - sqrt_delta_bot
-        if t1_bot >= 0.0:
+        if t1_bot * inv_d_len >= min_dist:
             if (ray_origin[2] + t1_bot * d_local_norm[2]) <= -h:
                 min_t = wp.min(min_t, t1_bot)
 
         t2_bot = -b_bot + sqrt_delta_bot
-        if t2_bot >= 0.0:
+        if t2_bot * inv_d_len >= min_dist:
             if (ray_origin[2] + t2_bot * d_local_norm[2]) <= -h:
                 min_t = wp.min(min_t, t2_bot)
 
@@ -368,8 +386,31 @@ def ray_intersect_capsule(ray_origin: wp.vec3, ray_direction: wp.vec3, r: float,
 
 
 @wp.func
+def _refine_barrel_side(
+    ray_origin: wp.vec3, ray_direction: wp.vec3, r: float, h: float, barrel_radius: float, t: float
+) -> float:
+    """Refine one ellipsoid root against the circular profile before applying the near bound."""
+    hit_side = ray_origin + t * ray_direction
+    radial_side = wp.sqrt(hit_side[0] * hit_side[0] + hit_side[1] * hit_side[1])
+    circle_sq = barrel_radius * barrel_radius - hit_side[2] * hit_side[2]
+    if radial_side > MINVAL and circle_sq > MINVAL:
+        circle_side = wp.sqrt(circle_sq)
+        end_radial_offset = wp.sqrt(barrel_radius * barrel_radius - h * h)
+        residual = radial_side - r - circle_side + end_radial_offset
+        radial_derivative = (hit_side[0] * ray_direction[0] + hit_side[1] * ray_direction[1]) / radial_side
+        axial_derivative = hit_side[2] * ray_direction[2] / circle_side
+        derivative = radial_derivative + axial_derivative
+        if wp.abs(derivative) > MINVAL:
+            refined_t = t - residual / derivative
+            refined_z = ray_origin[2] + refined_t * ray_direction[2]
+            if refined_t >= 0.0 and wp.abs(refined_z) <= h:
+                return refined_t
+    return t
+
+
+@wp.func
 def ray_intersect_cylinder(
-    ray_origin: wp.vec3, ray_direction: wp.vec3, r: float, h: float, barrel_radius: float = 0.0
+    ray_origin: wp.vec3, ray_direction: wp.vec3, r: float, h: float, barrel_radius: float = 0.0, min_dist: float = 0.0
 ) -> tuple[float, wp.vec3]:
     """Computes ray-cylinder intersection in the cylinder's local frame.
 
@@ -383,6 +424,7 @@ def ray_intersect_cylinder(
         barrel_radius: Radius of the circular side profile. Zero creates straight sides. Ray casting
             approximates a nonzero circular profile with a truncated ellipsoid that matches its end
             and equatorial radii.
+        min_dist: Inclusive lower bound on the ray parameter.
 
     Returns:
         The distance and local-space normal of the intersection point along the ray, or -1.0 and a zero vector if there is no intersection.
@@ -420,39 +462,22 @@ def ray_intersect_cylinder(
         if delta_side >= 0.0:
             sqrt_delta_side = wp.sqrt(delta_side)
             inv_2a_side = 1.0 / (2.0 * a_side)
-            t_side = (-b_side - sqrt_delta_side) * inv_2a_side
-            z_side = ray_origin[2] + t_side * ray_direction[2]
-            if t_side < 0.0 or wp.abs(z_side) > h:
-                t_side = (-b_side + sqrt_delta_side) * inv_2a_side
-                z_side = ray_origin[2] + t_side * ray_direction[2]
-            if t_side >= 0.0 and wp.abs(z_side) <= h:
-                min_t = t_side
-
-    # Refine the ellipsoid hit against the circular profile. One Newton step
-    # removes most of the approximation error without a quartic torus solver.
-    if barrel_radius > 0.0 and min_t < 1.0e10:
-        hit_side = ray_origin + min_t * ray_direction
-        radial_side = wp.sqrt(hit_side[0] * hit_side[0] + hit_side[1] * hit_side[1])
-        circle_sq = barrel_radius * barrel_radius - hit_side[2] * hit_side[2]
-        if radial_side > MINVAL and circle_sq > MINVAL:
-            circle_side = wp.sqrt(circle_sq)
-            end_radial_offset = wp.sqrt(barrel_radius * barrel_radius - h * h)
-            residual = radial_side - r - circle_side + end_radial_offset
-            radial_derivative = (hit_side[0] * ray_direction[0] + hit_side[1] * ray_direction[1]) / radial_side
-            axial_derivative = hit_side[2] * ray_direction[2] / circle_side
-            derivative = radial_derivative + axial_derivative
-            if wp.abs(derivative) > MINVAL:
-                refined_t = min_t - residual / derivative
-                refined_z = ray_origin[2] + refined_t * ray_direction[2]
-                if refined_t >= 0.0 and wp.abs(refined_z) <= h:
-                    min_t = refined_t
+            for i in range(2):
+                root = -sqrt_delta_side if i == 0 else sqrt_delta_side
+                t_side = (-b_side + root) * inv_2a_side
+                if t_side >= 0.0 and wp.abs(ray_origin[2] + t_side * ray_direction[2]) <= h:
+                    if barrel_radius > 0.0:
+                        t_side = _refine_barrel_side(ray_origin, ray_direction, r, h, barrel_radius, t_side)
+                    if t_side >= min_dist:
+                        min_t = t_side
+                        break
 
     # Intersection with caps
     if wp.abs(ray_direction[2]) > MINVAL:
         inv_d_z = 1.0 / ray_direction[2]
         # Top cap
         t_top = (h - ray_origin[2]) * inv_d_z
-        if t_top >= 0.0:
+        if t_top >= min_dist:
             x = ray_origin[0] + t_top * ray_direction[0]
             y = ray_origin[1] + t_top * ray_direction[1]
             if x * x + y * y <= r * r:
@@ -460,7 +485,7 @@ def ray_intersect_cylinder(
 
         # Bottom cap
         t_bot = (-h - ray_origin[2]) * inv_d_z
-        if t_bot >= 0.0:
+        if t_bot >= min_dist:
             x = ray_origin[0] + t_bot * ray_direction[0]
             y = ray_origin[1] + t_bot * ray_direction[1]
             if x * x + y * y <= r * r:
@@ -501,7 +526,7 @@ else:
 
 @wp.func
 def ray_intersect_cone(
-    ray_origin: wp.vec3, ray_direction: wp.vec3, radius: float, half_height: float
+    ray_origin: wp.vec3, ray_direction: wp.vec3, radius: float, half_height: float, min_dist: float = 0.0
 ) -> tuple[float, wp.vec3]:
     """Computes ray-cone intersection in the cone's local frame.
 
@@ -512,6 +537,7 @@ def ray_intersect_cone(
         ray_direction: The direction of the ray in the cone's local frame.
         radius: The radius of the cone's base.
         half_height: Half the height of the cone (distance from center to tip/base).
+        min_dist: Inclusive lower bound on the ray parameter.
 
     Returns:
         The distance and local-space normal of the intersection point along the ray, or -1.0 and a zero vector if there is no intersection.
@@ -526,11 +552,11 @@ def ray_intersect_cone(
     dx, dy, dz = _xyz(ray_direction)
 
     # Intersect the closed base and the finite side. Either can be the first
-    # surface along the ray, even when the ray starts inside the cone.
+    # surface after the near bound, even when the ray starts inside the cone.
     if wp.abs(dz) > MINVAL:
         t = (-half_height - oz) / dz
         p = ray_origin + t * ray_direction
-        if t >= 0.0 and p[0] * p[0] + p[1] * p[1] <= radius * radius:
+        if t >= min_dist and p[0] * p[0] + p[1] * p[1] <= radius * radius:
             t_hit = t
 
     # x^2 + y^2 = slope^2 * (half_height - z)^2
@@ -550,7 +576,7 @@ def ray_intersect_cone(
             elif i == 0 and wp.abs(b) > MINVAL:
                 # A ray parallel to a generator leaves a linear equation.
                 t = -0.5 * c / b
-            if t >= 0.0 and (t_hit < 0.0 or t < t_hit):
+            if t >= min_dist and (t_hit < 0.0 or t < t_hit):
                 if wp.abs(oz + t * dz) <= half_height:
                     t_hit = t
 
@@ -578,6 +604,7 @@ def ray_intersect_plane(
     ray_direction: wp.vec3,
     size: wp.vec3,
     enable_backface_culling: bool = False,
+    min_dist: float = 0.0,
 ) -> tuple[float, wp.vec3]:
     """Computes ray-plane intersection in the plane's local frame.
 
@@ -591,6 +618,7 @@ def ray_intersect_plane(
         ray_direction: The direction of the ray in the plane's local frame.
         size: ``(width, length, 0)`` -- full extents; ``0`` = infinite.
         enable_backface_culling: When ``True``, reject hits approached from behind the +Z normal.
+        min_dist: Inclusive lower bound on the ray parameter.
 
     Returns:
         The distance and local-space normal of the intersection point along the ray, or -1.0 and a zero vector if there is no intersection.
@@ -607,7 +635,7 @@ def ray_intersect_plane(
         return t_hit, normal
 
     t = -ray_origin[2] / ray_direction[2]
-    if t < 0.0:
+    if t < min_dist:
         return t_hit, normal
 
     hit_x = ray_origin[0] + t * ray_direction[0]
@@ -625,6 +653,11 @@ def ray_intersect_plane(
     normal = wp.vec3(0.0, 0.0, 1.0)
 
     return t_hit, normal
+
+
+@wp.func
+def _mesh_normal(normal: wp.vec3, size: wp.vec3) -> wp.vec3:
+    return wp.normalize(safe_div_vec3(normal, size))
 
 
 def _make_ray_intersect_mesh(compute_normal: bool):
@@ -668,7 +701,7 @@ def _make_ray_intersect_mesh(compute_normal: bool):
             if not enable_backface_culling or wp.dot(ray_direction, query.normal) < 0.0:
                 normal = wp.vec3(0.0)
                 if wp.static(compute_normal):
-                    normal = wp.normalize(safe_div_vec3(query.normal, size))
+                    normal = _mesh_normal(query.normal, size)
                 return query.t, normal, query.u, query.v, query.face
 
         return -1.0, wp.vec3(0.0), 0.0, 0.0, -1
@@ -678,6 +711,61 @@ def _make_ray_intersect_mesh(compute_normal: bool):
 
 ray_intersect_mesh = _make_ray_intersect_mesh(True)
 ray_intersect_mesh_no_normal = _make_ray_intersect_mesh(False)
+
+
+@wp.func_native("""
+// The traversal limit is nonnegative and finite.
+unsigned int bits;
+memcpy(&bits, &_limit, sizeof(bits));
+++bits;
+float expanded;
+memcpy(&expanded, &bits, sizeof(bits));
+return expanded;
+""")
+def _mesh_traversal_limit(_limit: float) -> float:
+    """Keep nodes whose rounded slab entry equals the cutoff; the final hit test remains exclusive."""
+    ...
+
+
+@wp.func_native("""
+if (!_mesh)
+    return wp::vec4(0.f, 0.f, 0.f, -1.f);
+
+// The surrounding scene query owns Warp's default CUDA BVH stack. Initialize
+// a separate triangle query so opening a mesh cannot overwrite pending shapes.
+wp::bvh_query_t query;
+query.bvh = wp::bvh_get(wp::mesh_get_bvh(_mesh));
+query.input_lower = _origin;
+query.input_upper = 1.0f / _direction;
+#if BVH_SHARED_STACK
+__shared__ int stack[BVH_QUERY_STACK_SIZE * WP_TILE_BLOCK_DIM];
+query.stack.ptr = &stack[threadIdx.x];
+#endif
+query.stack[0] = *query.bvh.root;
+query.count = 1;
+
+int face;
+float closest = _far;
+wp::vec3 normal(0.f);
+// A zero-radius capsule uses robust slabs for rays parallel to triangle bounds.
+while (wp::bvh_query_capsule_next(query, face, closest)) {
+    const auto a = wp::mesh_get_point(_mesh, 3 * face);
+    const auto b = wp::mesh_get_point(_mesh, 3 * face + 1);
+    const auto c = wp::mesh_get_point(_mesh, 3 * face + 2);
+    wp::vec3 n;
+    float t, u, v, sign;
+    if (wp::intersect_ray_tri_woop(_origin, _direction, a, b, c, t, u, v, sign, &n) && t >= _near && t < closest) {
+        closest = t;
+        normal = wp::normalize(n);
+    }
+}
+return wp::vec4(normal[0], normal[1], normal[2], closest < _far ? closest : -1.f);
+""")
+def _ray_intersect_mesh_interval(
+    _mesh: wp.handle, _origin: wp.vec3, _direction: wp.vec3, _near: float, _far: float
+) -> wp.vec4:
+    """Return the local face normal and original ray parameter until Warp mesh queries support a near bound."""
+    ...
 
 
 @wp.func
@@ -722,24 +810,25 @@ def ray_intersect_shape_local(
     ray_origin: wp.vec3,
     ray_direction: wp.vec3,
     enable_backface_culling: bool,
+    min_dist: float = 0.0,
 ) -> tuple[float, wp.vec3]:
-    """Intersects a ray in the shape's local frame; returns the distance and local normal, or -1.0."""
+    """Return the first local surface at or beyond ``min_dist`` and its normal, or -1.0 on a miss."""
     t_hit = -1.0
     normal = wp.vec3(0.0)
     if geomtype == GeoType.PLANE:
-        t_hit, normal = ray_intersect_plane(ray_origin, ray_direction, size, enable_backface_culling)
+        t_hit, normal = ray_intersect_plane(ray_origin, ray_direction, size, enable_backface_culling, min_dist)
     elif geomtype == GeoType.SPHERE:
-        t_hit, normal = ray_intersect_sphere(ray_origin, ray_direction, size[0])
+        t_hit, normal = ray_intersect_sphere(ray_origin, ray_direction, size[0], min_dist)
     elif geomtype == GeoType.BOX:
-        t_hit, normal = ray_intersect_box(ray_origin, ray_direction, size)
+        t_hit, normal = ray_intersect_box(ray_origin, ray_direction, size, min_dist)
     elif geomtype == GeoType.CAPSULE:
-        t_hit, normal = ray_intersect_capsule(ray_origin, ray_direction, size[0], size[1])
+        t_hit, normal = ray_intersect_capsule(ray_origin, ray_direction, size[0], size[1], min_dist)
     elif geomtype == GeoType.CYLINDER:
-        t_hit, normal = ray_intersect_cylinder(ray_origin, ray_direction, size[0], size[1], size[2])
+        t_hit, normal = ray_intersect_cylinder(ray_origin, ray_direction, size[0], size[1], size[2], min_dist)
     elif geomtype == GeoType.CONE:
-        t_hit, normal = ray_intersect_cone(ray_origin, ray_direction, size[0], size[1])
+        t_hit, normal = ray_intersect_cone(ray_origin, ray_direction, size[0], size[1], min_dist)
     elif geomtype == GeoType.ELLIPSOID:
-        t_hit, normal = ray_intersect_ellipsoid(ray_origin, ray_direction, size)
+        t_hit, normal = ray_intersect_ellipsoid(ray_origin, ray_direction, size, min_dist)
     return t_hit, normal
 
 
@@ -759,6 +848,7 @@ def _make_ray_intersect_shape(compute_normal: bool):
         ray_origin: wp.vec3,
         ray_direction: wp.vec3,
         enable_backface_culling: bool,
+        min_dist: float = 0.0,
     ) -> tuple[float, wp.vec3]:
         """Maps a world-space ray into the shape's local frame, dispatches to the matching primitive routine, and rotates the normal back to world.
 
@@ -774,6 +864,7 @@ def _make_ray_intersect_shape(compute_normal: bool):
             ray_direction: The direction of the ray in world space.
             enable_backface_culling: When ``True``, reject plane hits approached from
                 behind (ray direction aligned with the plane normal).
+            min_dist: Inclusive lower bound on the ray parameter.
 
         Returns:
             The distance and world-space normal of the intersection point along the ray (a zero vector in the ``no_normal`` variant), or -1.0 and a zero vector if there is no intersection.
@@ -781,7 +872,7 @@ def _make_ray_intersect_shape(compute_normal: bool):
         ray_origin_local, ray_direction_local = map_ray_to_local(geom_to_world, ray_origin, ray_direction)
 
         t_hit, normal_local = ray_intersect_shape_local(
-            size, geomtype, ray_origin_local, ray_direction_local, enable_backface_culling
+            size, geomtype, ray_origin_local, ray_direction_local, enable_backface_culling, min_dist
         )
 
         normal = wp.vec3(0.0)
@@ -920,6 +1011,8 @@ def intersect_ray(
     ray_directions: wp.array[wp.vec3],
     ray_worlds: wp.array[wp.int32],
     ray_count: wp.array[wp.int32] | None = None,
+    min_dist: float = 0.0,
+    max_dist: float = MAXVAL,
     enable_global_world: bool = True,
     out_dist: wp.array[float] | None = None,
     out_shape_id: wp.array[wp.int32] | None = None,
@@ -943,6 +1036,10 @@ def intersect_ray(
     which are accessible from every world. A ray whose world is ``-1`` is cast
     against the global world only.
 
+    The Warp backend searches the float32 interval ``[min_dist, max_dist)``
+    measured from the original ray origin. If the interval starts inside a
+    solid, the ray can hit its exit surface.
+
     ``out_dist``, ``out_shape_id`` and ``out_normal`` are optional outputs.
     Pass ``None`` to skip writing a channel.
 
@@ -958,6 +1055,9 @@ def intersect_ray(
             or output array. Rays outside the active prefix are not read, and their outputs are left unchanged.
             The array must be on the model device and is read on every launch or graph replay. Omit it to cast
             all ``num_rays = ray_origins.shape[0]`` rays.
+        min_dist: Inclusive near distance [m] shared by all rays. Defaults to zero.
+        max_dist: Exclusive far distance [m] shared by all rays. Defaults to the
+            existing traversal limit of ``1e10`` m.
         enable_global_world: Whether to enable global world raycasting.
         out_dist: Optional output hit distances [m], shape [num_rays]. ``-1`` on miss.
         out_shape_id: Optional output hit shape indices, shape [num_rays]. ``-1`` on miss.
@@ -969,16 +1069,30 @@ def intersect_ray(
             the OptiX shapes were built (see :meth:`~newton.Model.bvh_build_shapes`).
 
     Raises:
-        ValueError: If ``backend`` is unknown or ``ray_count`` is supplied with the OptiX backend.
+        ValueError: If ``backend`` is unknown, the bounds violate
+            ``0 <= min_dist < max_dist <= 1e10`` or coincide in float32, or
+            OptiX is used with ``ray_count`` or nondefault distance bounds.
         RuntimeError: If ``backend="optix"`` and the ``newton[optix]`` extra is missing,
             :attr:`~newton.Model.optix_shapes` has not been built, or a CUDA graph is being captured.
     """
 
     if backend not in ("warp", "optix"):
         raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
+    bounds = _DEFAULT_RAY_BOUNDS
+    has_min_dist = False
+    has_bounds = bool(min_dist != 0.0 or max_dist != MAXVAL)
+    if has_bounds:
+        if not 0.0 <= min_dist < max_dist <= MAXVAL:
+            raise ValueError(f"Expected 0 <= min_dist < max_dist <= {MAXVAL}, got {min_dist}, {max_dist}")
+        bounds = wp.vec2(min_dist, max_dist)
+        has_min_dist = bounds[0] != 0.0
+        if bounds[0] == bounds[1]:
+            raise ValueError("min_dist and max_dist must be distinct in float32")
     if backend == "optix":
         if ray_count is not None:
             raise ValueError("The OptiX backend does not support ray_count")
+        if has_bounds:
+            raise ValueError("The OptiX backend does not support nondefault min_dist or max_dist")
         try:
             from .optix import intersect_rays  # noqa: PLC0415
         except ImportError as exc:
@@ -1049,6 +1163,8 @@ def intersect_ray(
         fast_math=fast_math,
         enable_global_world=enable_global_world,
         has_ray_count=ray_count is not None,
+        has_bounds=has_bounds,
+        has_min_dist=has_min_dist,
         write_dist=out_dist is not None,
         write_shape_id=out_shape_id is not None,
         write_normal=out_normal is not None,
@@ -1056,6 +1172,9 @@ def intersect_ray(
     wp.launch(
         kernel=kernel,
         dim=ray_origins.shape[0],
+        # Near queries need two shared BVH stacks. A single warp per block
+        # lets short traversals release their stacks independently.
+        block_dim=32 if has_min_dist else None,
         inputs=[
             model.bvh_shapes.id,
             model.bvh_shapes_group_roots,
@@ -1068,6 +1187,7 @@ def intersect_ray(
             ray_directions,
             ray_worlds,
             ray_count,
+            bounds,
         ],
         outputs=[
             out_dist,
@@ -1078,17 +1198,25 @@ def intersect_ray(
     )
 
 
+@wp.func
+def _query_ray_robust(bvh_id: wp.handle, origin: wp.vec3f, direction: wp.vec3f, root: wp.int32):
+    # A zero-radius capsule keeps grazing rays on slab boundaries.
+    return wp.bvh_query_capsule(bvh_id, origin, direction, 0.0, root)
+
+
 @cache
 def _make_intersect_ray_kernel(
     *,
     fast_math: bool,
     enable_global_world: bool,
     has_ray_count: bool,
+    has_bounds: bool,
+    has_min_dist: bool,
     write_dist: bool,
     write_shape_id: bool,
     write_normal: bool,
 ):
-    """Reuse the kernel for a given set of static options, independent of the model."""
+    """Reuse the kernel for a given set of static options, independent of the model and distances."""
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": fast_math})
     def _intersect_ray_kernel(
@@ -1103,6 +1231,7 @@ def _make_intersect_ray_kernel(
         ray_direction: wp.array[wp.vec3],
         ray_world: wp.array[wp.int32],
         ray_count: wp.array[wp.int32],
+        bounds: _RayBounds,
         out_dist: wp.array[float],
         out_shape_id: wp.array[wp.int32],
         out_normal: wp.array[wp.vec3],
@@ -1114,23 +1243,32 @@ def _make_intersect_ray_kernel(
 
         origin = ray_origin[rayid]
         direction = ray_direction[rayid]
+        min_dist = bounds[0] if wp.static(has_min_dist) else 0.0
+        closest_dist = float(bounds[1])
 
-        min_dist = float(MAXVAL)
         min_shape_id = wp.int32(-1)
         min_normal = wp.vec3(0.0)
 
         # Pass 0 queries the ray's own world; pass 1 the global world shared by all.
-        for i in range(wp.static(2 if enable_global_world else 1)):
+        num_passes = wp.static(2 if enable_global_world else 1)
+        if wp.static(has_min_dist and enable_global_world and not write_normal):
+            # Avoid duplicating traversal state in the depth kernel. With normals,
+            # Warp's unrolled loop is faster for simple geometry.
+            num_passes = int(num_passes)
+        for i in range(num_passes):
             groupid = ray_world[rayid] if i == 0 else bvh_shapes_group_roots.shape[0] - 1
 
             bvh_root = bvh_shapes_group_roots[groupid]
             if bvh_root < 0:
                 continue
 
-            query = wp.bvh_query_ray(bvh_id, origin, direction, bvh_root)
+            if wp.static(has_bounds):
+                query = wp.static(_query_ray_robust)(bvh_id, origin, direction, bvh_root)
+            else:
+                query = wp.bvh_query_ray(bvh_id, origin, direction, bvh_root)
             bvh_shape_id = wp.int32(0)
 
-            while wp.bvh_query_next(query, bvh_shape_id, min_dist):
+            while wp.bvh_query_next(query, bvh_shape_id, closest_dist):
                 if bvh_shape_enabled[bvh_shape_id] != BVH_SHAPE_INACTIVE:
                     shape_id = wp.int32(bvh_shape_enabled[bvh_shape_id])
                     geom_type = shape_type[shape_id]
@@ -1146,8 +1284,22 @@ def _make_intersect_ray_kernel(
                             shape_scale[shape_id],
                             shape_source_ptr[shape_id],
                             False,
-                            min_dist,
+                            _mesh_traversal_limit(closest_dist) if wp.static(has_bounds) else closest_dist,
                         )
+                        if wp.static(has_min_dist):
+                            # Only a clipped first hit can hide another face in this mesh.
+                            if hit_dist >= 0.0 and hit_dist < min_dist:
+                                hit = _ray_intersect_mesh_interval(
+                                    shape_source_ptr[shape_id],
+                                    ray_origin_local,
+                                    ray_direction_local,
+                                    min_dist,
+                                    closest_dist,
+                                )
+                                hit_dist = hit[3]
+                                hit_normal_local = _mesh_normal(
+                                    wp.vec3(hit[0], hit[1], hit[2]), wp.vec3(shape_scale[shape_id])
+                                )
                         hit_normal = wp.vec3(0.0)
                         if hit_dist >= 0.0:
                             hit_normal = wp.normalize(wp.transform_vector(geom_to_world, hit_normal_local))
@@ -1159,14 +1311,15 @@ def _make_intersect_ray_kernel(
                             origin,
                             direction,
                             False,
+                            min_dist,
                         )
-                    if hit_dist >= 0.0 and hit_dist < min_dist:
-                        min_dist = hit_dist
+                    if hit_dist >= min_dist and hit_dist < closest_dist:
+                        closest_dist = hit_dist
                         min_shape_id = shape_id
                         min_normal = hit_normal
 
         if wp.static(write_dist):
-            out_dist[rayid] = wp.where(min_shape_id < 0, -1.0, min_dist)
+            out_dist[rayid] = wp.where(min_shape_id < 0, -1.0, closest_dist)
         if wp.static(write_shape_id):
             out_shape_id[rayid] = min_shape_id
         if wp.static(write_normal):

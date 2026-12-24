@@ -3,6 +3,8 @@
 
 import unittest
 import weakref
+from collections.abc import Callable
+from typing import Literal
 
 import numpy as np
 import warp as wp
@@ -930,7 +932,17 @@ def _copy_ray_count_for_test(source: wp.array[wp.int32], count: wp.array[wp.int3
 
 
 def _assert_intersect_ray_count(
-    model, origins, directions, worlds, expected_dist, expected_shape, expected_normal, device
+    model: newton.Model,
+    origins: wp.array[wp.vec3],
+    directions: wp.array[wp.vec3],
+    worlds: wp.array[wp.int32],
+    expected_dist: np.ndarray,
+    expected_shape: np.ndarray,
+    expected_normal: np.ndarray,
+    device: str,
+    *,
+    min_dist: float = 0.0,
+    max_dist: float = newton.MAXVAL,
 ):
     """Check counted rays and untouched outputs for ordinary launches and captured replays."""
     count = wp.zeros(1, dtype=wp.int32, device=device)
@@ -949,9 +961,11 @@ def _assert_intersect_ray_count(
             out_dist=out_dist,
             out_shape_id=out_shape,
             out_normal=out_normal,
+            min_dist=min_dist,
+            max_dist=max_dist,
         )
 
-    def check(cast_rays):
+    def check(cast_rays: int):
         dist = np.full_like(expected_dist, 99.0)
         shape = np.full_like(expected_shape, 99)
         normal = np.full_like(expected_normal, 99.0)
@@ -962,8 +976,8 @@ def _assert_intersect_ray_count(
         np.testing.assert_array_equal(out_shape.numpy(), shape)
         np.testing.assert_allclose(out_normal.numpy(), normal, atol=1e-5)
 
-    def exercise(launch, count_input):
-        for cast_rays in (0, 3, n, 2):
+    def exercise(launch: Callable[[], None], count_input: wp.array[wp.int32]):
+        for cast_rays in (0, n - 2, n, 2):
             count_input.fill_(cast_rays)
             out_dist.fill_(99.0)
             out_shape.fill_(99)
@@ -990,6 +1004,8 @@ def _assert_intersect_ray_count(
         ray_worlds=worlds,
         ray_count=count,
         out_shape_id=out_shape,
+        min_dist=min_dist,
+        max_dist=max_dist,
     )
     expected = np.full_like(expected_shape, 99)
     expected[:3] = expected_shape[:3]
@@ -1154,7 +1170,159 @@ def test_intersect_ray_global_world(test: TestRaycast, device: str, backend: str
     )
 
 
+def test_intersect_ray_distance_bounds(test: TestRaycast, device: str):
+    """See the target in each world past a shared near occluder."""
+    model, global_box, sphere0, sphere1 = _make_global_world_model(device)
+    origins = wp.full(3, wp.vec3(0.0, -1.0, 0.0), dtype=wp.vec3, device=device)
+    directions = wp.full(3, wp.vec3(0.0, 1.0, 0.0), dtype=wp.vec3, device=device)
+    worlds = wp.array([0, 1, -1], dtype=wp.int32, device=device)
+    dist = wp.empty(3, dtype=float, device=device)
+    shape = wp.empty(3, dtype=wp.int32, device=device)
+    normal = wp.empty(3, dtype=wp.vec3, device=device)
+
+    def cast(*, min_dist: float = 0.0, max_dist: float = newton.MAXVAL, backend: Literal["warp", "optix"] = "warp"):
+        newton.intersect_ray(
+            model,
+            ray_origins=origins,
+            ray_directions=directions,
+            ray_worlds=worlds,
+            out_dist=dist,
+            out_shape_id=shape,
+            out_normal=normal,
+            min_dist=min_dist,
+            max_dist=max_dist,
+            backend=backend,
+        )
+
+    # The global box spans [0.5, 1.5] m. Clipping past it reveals different spheres.
+    cast(min_dist=2.0)
+    np.testing.assert_allclose(dist.numpy(), [5.5, 10.5, -1.0])
+    np.testing.assert_array_equal(shape.numpy(), [sphere0, sphere1, -1])
+    np.testing.assert_allclose(normal.numpy(), [[0, -1, 0], [0, -1, 0], [0, 0, 0]])
+
+    # Starting inside the box must find its exit, not discard the whole shape.
+    cast(min_dist=1.0)
+    np.testing.assert_allclose(dist.numpy(), [1.5] * 3)
+    np.testing.assert_array_equal(shape.numpy(), [global_box] * 3)
+    np.testing.assert_allclose(normal.numpy(), [[0, 1, 0]] * 3)
+
+    # Include a surface at the near endpoint, but not the one at the far endpoint.
+    _assert_intersect_ray_count(
+        model,
+        origins,
+        directions,
+        worlds,
+        np.array([5.5, -1.0, -1.0], dtype=np.float32),
+        np.array([sphere0, -1, -1], dtype=np.int32),
+        np.array([[0, -1, 0], [0, 0, 0], [0, 0, 0]], dtype=np.float32),
+        device,
+        min_dist=5.5,
+        max_dist=10.5,
+    )
+
+    cast(max_dist=0.5)
+    np.testing.assert_array_equal(dist.numpy(), [-1.0] * 3)
+    np.testing.assert_array_equal(shape.numpy(), [-1] * 3)
+    np.testing.assert_array_equal(normal.numpy(), np.zeros((3, 3)))
+
+    # A ray parallel to a box face can hit the edge of the entrance.
+    origins.fill_(wp.vec3(0.5, -1.0, 0.0))
+    cast(max_dist=1.0)
+    np.testing.assert_array_equal(dist.numpy(), [0.5] * 3)
+
+    # A distinct float64 pair can collapse to an empty interval in the kernel.
+    for near, far in ((-1.0, 2.0), (2.0, 2.0), (3.0, 2.0), (0.5, 0.5 + 1e-10), (np.nan, 1.0), (0.0, np.inf)):
+        with test.subTest(near=near, far=far), test.assertRaisesRegex(ValueError, "min_dist.*max_dist"):
+            cast(min_dist=near, max_dist=far)
+
+    with test.assertRaisesRegex(ValueError, "OptiX.*min_dist.*max_dist"):
+        cast(backend="optix", max_dist=1.0)
+
+
+def test_intersect_ray_clipped_surfaces(test: TestRaycast, device: str):
+    """Select the first in-range surface even when a world-space shift would round onto the entrance."""
+    builder = newton.ModelBuilder()
+    box = builder.add_shape_box(
+        -1, hx=0.5, hy=0.5, hz=0.5, xform=wp.transform(wp.vec3(16.0, 0.0, 0.0), wp.quat_identity())
+    )
+    cone = builder.add_shape_cone(-1, radius=1.0, half_height=1.0)
+    mesh = newton.Mesh.create_box(0.5)
+    mesh.vertices = mesh.vertices + np.array([16.0, 4.0, 0.0], dtype=np.float32)
+    mesh_id = builder.add_shape_mesh(-1, mesh=mesh)
+    # After clipping the near face, hit the edge of the scaled triangle with a unit normal.
+    scale = (2.0**-26, 2.0**-26, 2.0**-12)
+    edge_mesh = newton.Mesh(
+        vertices=np.array(
+            [[0, -1, 2], [1, 0, 2], [0, 1, 2], [-1, -1, 0.5], [1, -1, 0.5], [0, 1, 0.5]], dtype=np.float32
+        )
+        / scale,
+        indices=np.arange(6, dtype=np.int32),
+        compute_inertia=False,
+    )
+    edge = builder.add_shape_mesh(-1, mesh=edge_mesh, scale=scale, xform=wp.transform(wp.vec3(0.0, 12.0, 0.0)))
+    barrel = builder.add_shape_cylinder(
+        -1, radius=1.0, half_height=1.0, barrel_radius=2.0, xform=wp.transform(wp.vec3(0.0, 8.0, 0.0))
+    )
+    # Leave pending shape nodes while traversing a mesh's triangle BVH on the same ray.
+    mesh_row = [
+        builder.add_shape_mesh(-1, mesh=mesh, xform=wp.transform(wp.vec3(float(x), 12.0, 0.0))) for x in range(0, 12, 2)
+    ]
+    closer = builder.add_shape_box(-1, hx=0.5, hy=0.5, hz=0.5, xform=wp.transform(wp.vec3(2.0, 16.0, 0.0)))
+    # With multiple BVH leaves the slab entry can round to the upper bound
+    # while the watertight triangle hit is one float32 step below it.
+    triangle = np.array([[-1, -1, 1], [2, -1, 1], [-1, 2, 1]], dtype=np.float32)
+    leaves = newton.Mesh(
+        vertices=np.concatenate([triangle + np.array([5 * i, 0, 0], dtype=np.float32) for i in range(16)]),
+        indices=np.arange(48, dtype=np.int32),
+        compute_inertia=False,
+    )
+    surface = builder.add_shape_mesh(-1, mesh=leaves, xform=wp.transform(wp.vec3(0.0, 20.0, 0.0)))
+    model = builder.finalize(device=device)
+    worlds = wp.full(1, -1, dtype=wp.int32, device=device)
+    dist = wp.empty(1, dtype=float, device=device)
+    shape = wp.empty(1, dtype=wp.int32, device=device)
+    normal = wp.empty(1, dtype=wp.vec3, device=device)
+    # Both boxes have surfaces at 1 and 2, one translated by its pose and one by its vertices.
+    barrel_radius = 1.0 + np.sqrt(4.0 - 0.5**2) - np.sqrt(3.0)
+    for origin, direction, near, far, expected, shape_id in (
+        ((14.5, 0, 0), (1, 0, 0), 1.0 + 2**-22, 2.5, 2.0, box),
+        ((14.5, 0, 0), (1, 0, 0), 0.5 + 3 * 2**-22, 1.0, -1.0, -1),
+        ((14.5, 4, 0), (1, 0, 0), 1.0 + 2**-22, 2.5, 2.0, mesh_id),
+        ((14.5, 4, 0), (1, 0, 0), 0.5 + 3 * 2**-22, 1.0, -1.0, -1),
+        ((0, 12, 0), (0, 0, 1), 1.0, 3.0, 2.0, edge),
+        ((0, 16, 0), (1, 0, 0), 0.1, 30.0, 1.5, closer),
+        ((0, 16, 0), (1, 0, 0), 2.5 + 2**-20, 30.0, 15.5, mesh_row[0]),
+        ((0, 16, 0), (1, 0, 0), 16.0, 30.0, 16.5, mesh_row[0]),
+        ((0, 20, 0.10000003), (0, 0, 1), 0.1, 0.9, np.nextafter(np.float32(0.9), np.float32(0)), surface),
+        ((-2, 0, 0), (1, 0, 0), 2.0, 3.0, 2.5, cone),
+        ((0, 0, 2), (0, 0, -1), 2.0, 4.0, 3.0, cone),
+        # The near bound lies between the barrel approximation and its refined surface.
+        ((-2, 8, 0.5), (1, 0, 0), 0.794, 1.0, 2.0 - barrel_radius, barrel),
+        ((-2, 8, 0.5), (1, 0, 0), 3.205, 4.0, -1.0, -1),
+    ):
+        with test.subTest(origin=origin, near=near):
+            newton.intersect_ray(
+                model,
+                ray_origins=wp.array([origin], dtype=wp.vec3, device=device),
+                ray_directions=wp.array([direction], dtype=wp.vec3, device=device),
+                ray_worlds=worlds,
+                min_dist=near,
+                max_dist=far,
+                out_dist=dist,
+                out_shape_id=shape,
+                out_normal=normal,
+            )
+            actual = dist.numpy()[0]
+            test.assertAlmostEqual(actual, expected, delta=1e-6)
+            np.testing.assert_array_equal(shape.numpy(), [shape_id])
+            if shape_id != -1:
+                test.assertLess(actual, np.float32(far))
+            if shape_id == edge:
+                np.testing.assert_array_equal(normal.numpy(), [[0, 0, 1]])
+
+
 def test_intersect_ray_heightfield_uses_finalize_bvh(test: TestRaycast, device: str, backend: str = "warp"):
+    """Check that the finalized BVH finds heightfield hits within the requested interval."""
     builder = newton.ModelBuilder()
     heightfield = Heightfield(data=np.zeros((2, 2), dtype=np.float32), nrow=2, ncol=2, hx=1.0, hy=1.0)
     shape_id = builder.add_shape_heightfield(heightfield=heightfield)
@@ -1170,18 +1338,26 @@ def test_intersect_ray_heightfield_uses_finalize_bvh(test: TestRaycast, device: 
     out_dist = wp.empty(shape=1, dtype=float, device=device)
     out_shape_id = wp.empty(shape=1, dtype=wp.int32, device=device)
 
-    newton.intersect_ray(
-        model,
-        backend=backend,
-        ray_origins=origins,
-        ray_directions=directions,
-        ray_worlds=worlds,
-        out_dist=out_dist,
-        out_shape_id=out_shape_id,
-    )
-
-    np.testing.assert_allclose(out_dist.numpy(), np.array([2.0], dtype=np.float32), atol=1e-5)
-    np.testing.assert_array_equal(out_shape_id.numpy(), np.array([shape_id], dtype=np.int32))
+    # Heightfields use the mesh query, including when a near bound is supplied.
+    cases = [({}, 2.0, shape_id)]
+    if backend == "warp":
+        cases.extend(
+            [({"min_dist": 1.0, "max_dist": 2.0}, -1.0, -1), ({"min_dist": 1.0, "max_dist": 2.5}, 2.0, shape_id)]
+        )
+    for bounds, distance, expected_shape in cases:
+        with test.subTest(**bounds):
+            newton.intersect_ray(
+                model,
+                backend=backend,
+                ray_origins=origins,
+                ray_directions=directions,
+                ray_worlds=worlds,
+                out_dist=out_dist,
+                out_shape_id=out_shape_id,
+                **bounds,
+            )
+            np.testing.assert_allclose(out_dist.numpy(), [distance], atol=1e-5)
+            np.testing.assert_array_equal(out_shape_id.numpy(), [expected_shape])
 
 
 def test_intersect_ray_heightfield_flat_at_min_z(test: TestRaycast, device: str):
@@ -1311,8 +1487,14 @@ add_function_test(
     devices=devices,
 )
 add_function_test(TestRaycast, "test_intersect_ray", test_intersect_ray, devices=devices)
-add_function_test(TestRaycast, "test_intersect_ray_count", test_intersect_ray_count, devices=devices)
 add_function_test(TestRaycast, "test_intersect_ray_distant_shapes", test_intersect_ray_distant_shapes, devices=devices)
+add_function_test(
+    TestRaycast, "test_intersect_ray_clipped_surfaces", test_intersect_ray_clipped_surfaces, devices=devices
+)
+add_function_test(
+    TestRaycast, "test_intersect_ray_distance_bounds", test_intersect_ray_distance_bounds, devices=devices
+)
+add_function_test(TestRaycast, "test_intersect_ray_count", test_intersect_ray_count, devices=devices)
 for test_func in (
     test_intersect_ray,
     test_intersect_ray_global_world,
