@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING, Literal
 
 import warp as wp
@@ -1052,10 +1053,50 @@ def intersect_ray(
             "model.bvh_refit_shapes(state) after state changes."
         )
 
-    write_dist = out_dist is not None
-    write_shape_id = out_shape_id is not None
-    write_normal = out_normal is not None
-    has_ray_count = ray_count is not None
+    kernel = _make_intersect_ray_kernel(
+        fast_math=fast_math,
+        enable_global_world=enable_global_world,
+        has_ray_count=ray_count is not None,
+        write_dist=out_dist is not None,
+        write_shape_id=out_shape_id is not None,
+        write_normal=out_normal is not None,
+    )
+    wp.launch(
+        kernel=kernel,
+        dim=ray_origins.shape[0],
+        inputs=[
+            model.bvh_shapes.id,
+            model.bvh_shapes_group_roots,
+            model._bvh_shape_active_leaves,
+            model.bvh_shape_world_transforms,
+            model.shape_type,
+            model.shape_scale,
+            model.shape_source_ptr,
+            ray_origins,
+            ray_directions,
+            ray_worlds,
+            ray_count,
+        ],
+        outputs=[
+            out_dist,
+            out_shape_id,
+            out_normal,
+        ],
+        device=model.device,
+    )
+
+
+@cache
+def _make_intersect_ray_kernel(
+    *,
+    fast_math: bool,
+    enable_global_world: bool,
+    has_ray_count: bool,
+    write_dist: bool,
+    write_shape_id: bool,
+    write_normal: bool,
+):
+    """Reuse the kernel for a given set of static options, independent of the model."""
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": fast_math})
     def _intersect_ray_kernel(
@@ -1139,26 +1180,4 @@ def intersect_ray(
         if wp.static(write_normal):
             out_normal[rayid] = min_normal
 
-    wp.launch(
-        kernel=_intersect_ray_kernel,
-        dim=ray_origins.shape[0],
-        inputs=[
-            model.bvh_shapes.id,
-            model.bvh_shapes_group_roots,
-            model._bvh_shape_active_leaves,
-            model.bvh_shape_world_transforms,
-            model.shape_type,
-            model.shape_scale,
-            model.shape_source_ptr,
-            ray_origins,
-            ray_directions,
-            ray_worlds,
-            ray_count,
-        ],
-        outputs=[
-            out_dist,
-            out_shape_id,
-            out_normal,
-        ],
-        device=model.device,
-    )
+    return _intersect_ray_kernel
